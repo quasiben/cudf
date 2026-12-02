@@ -144,9 +144,10 @@ class ShuffleManager:
                 net_memory_delta=0,
             )
             with opaque_memory_usage(reservation):
-                partitioned_table, offsets = plc.partitioning.hash_partition(
-                    chunk.table_view(),
-                    list(columns_to_hash),
+                table = chunk.table_view()
+                partitioned_table, offsets = _hash_partition(
+                    table,
+                    plc.Table([table.columns()[i] for i in columns_to_hash]),
                     self._manager.num_partitions,
                     stream=stream,
                     mr=br.device_mr,
@@ -202,7 +203,7 @@ class ShuffleManager:
             with opaque_memory_usage(reservation.split(chunk_nbytes)):
                 key_table = _evaluate_key_table(chunk, keys, schema)
             with opaque_memory_usage(reservation):
-                partitioned_table, offsets = plc.partitioning.hash_partition(
+                partitioned_table, offsets = _hash_partition(
                     chunk.table_view(),
                     key_table,
                     self._manager.num_partitions,
@@ -582,6 +583,56 @@ class LocalRepartitioner:
             CUDA stream for the unpack operation.
         """
         return await self._local_shuffle.extract_chunk(partition_id, stream)
+
+
+# ``cudf::hash_partition`` switches to its fallback kernel above this many partitions.
+_HASH_PARTITION_OPTIMIZED_LIMIT = 1024
+
+
+def _hash_partition(
+    table: plc.Table,
+    key_table: plc.Table,
+    num_partitions: int,
+    *,
+    stream: Stream,
+    mr: Any,
+) -> tuple[plc.Table, list[int]]:
+    """
+    Hash-partition ``table`` by ``key_table``, like ``plc.partitioning.hash_partition``.
+
+    Above 1024 partitions ``cudf::hash_partition`` indexes a scratch array of
+    ``ceil(num_rows / 256) * num_partitions`` elements with a 32-bit integer.
+    Once that product reaches 2**31 the kernel writes out of bounds: the result
+    is silently wrong or a later CUDA call reports an illegal memory access. For
+    those partition counts, hash the keys, take the remainder, and partition by
+    that map. Rows land in the same partitions.
+    """
+    if (
+        num_partitions <= _HASH_PARTITION_OPTIMIZED_LIMIT
+        or key_table.num_columns() == 0
+        or table.num_rows() == 0
+        or any(
+            c.type().id() in (plc.TypeId.LIST, plc.TypeId.STRUCT)
+            for c in key_table.columns()
+        )
+    ):
+        return plc.partitioning.hash_partition(
+            table, key_table, num_partitions, stream=stream, mr=mr
+        )
+    uint32 = plc.DataType(plc.TypeId.UINT32)
+    hashes = plc.hashing.murmurhash3_x86_32(key_table, stream=stream, mr=mr)
+    partition_map = plc.binaryop.binary_operation(
+        hashes,
+        plc.Scalar.from_py(num_partitions, uint32, stream=stream),
+        plc.binaryop.BinaryOperator.MOD,
+        uint32,
+        stream=stream,
+        mr=mr,
+    )
+    del hashes
+    return plc.partitioning.partition(
+        table, partition_map, num_partitions, stream=stream, mr=mr
+    )
 
 
 def _key_column_indices(

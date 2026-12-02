@@ -12,6 +12,8 @@
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/contiguous_split.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/partitioning.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <cudf_streaming/partition_utils.hpp>
@@ -63,6 +65,44 @@ TEST_P(NumOfPartitions, partition_and_pack)
   // Compare the input table with the result. We ignore the row order by
   // sorting by their index (first column).
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sort_table(expect), sort_table(result));
+}
+
+class ManyPartitions : public cudf::test::BaseFixture {};
+
+// Above 1024 partitions `partition_and_pack` hashes the key columns and partitions by
+// the resulting map instead of calling `cudf::hash_partition`, whose fallback kernel
+// overflows a 32-bit index for large inputs. Rows must land in the same partitions.
+TEST_F(ManyPartitions, same_assignment_as_hash_partition)
+{
+  int const num_partitions    = 2000;
+  std::int64_t const seed     = 42;
+  cudf::hash_id const hash_fn = cudf::hash_id::HASH_MURMUR3;
+  auto stream                 = cudf::get_default_stream();
+  auto br                     = rapidsmpf::BufferResource::create(mr());
+
+  cudf::table input = random_table_with_index(seed, 20000, 0, 1000000);
+
+  auto chunks = partition_and_pack(input, {1}, num_partitions, hash_fn, seed, stream, br.get());
+  ASSERT_EQ(chunks.size(), num_partitions);
+
+  auto [reordered, offsets] =
+    cudf::hash_partition(input, {1}, num_partitions, hash_fn, seed, stream, mr());
+  ASSERT_EQ(offsets.size(), num_partitions + 1);
+  auto const expect =
+    cudf::split(reordered->view(),
+                std::vector<cudf::size_type>(offsets.begin() + 1, offsets.end() - 1),
+                stream);
+
+  for (int i = 0; i < num_partitions; ++i) {
+    std::vector<rapidsmpf::PackedData> one;
+    one.push_back(std::move(chunks.at(static_cast<rapidsmpf::shuffler::PartID>(i))));
+    auto got = unpack_and_concat(std::move(one), stream, br.get());
+    ASSERT_EQ(got->num_rows(), expect[i].num_rows()) << "partition " << i;
+    // Row order inside a partition is not specified: compare sorted by the index column.
+    if (got->num_rows() > 0) {
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sort_table(expect[i]), sort_table(got));
+    }
+  }
 }
 
 TEST_P(NumOfPartitions, round_trip_with_reservations)

@@ -3,11 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cudf/binaryop.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/hashing.hpp>
+#include <cudf/partitioning.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cudf_streaming/partition_utils.hpp>
 #include <cudf_streaming/utils.hpp>
@@ -26,6 +31,8 @@
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -35,6 +42,55 @@
 namespace cudf_streaming {
 
 namespace {
+
+/// `cudf::hash_partition` switches to its fallback kernel above this many partitions.
+constexpr int cudf_hash_partition_optimized_limit = 1024;
+
+/**
+ * @brief Hash-partition `table` on `columns_to_hash`, like `cudf::hash_partition`.
+ *
+ * Above 1024 partitions `cudf::hash_partition` keeps two scratch arrays of
+ * `ceil(num_rows / 256) * num_partitions` elements and computes an index into
+ * them as a 32-bit `size_type`. Once that product reaches 2^31 (1882 partitions
+ * and 292.2 million rows, or 10040 partitions and 55 million rows) the index
+ * wraps negative and the kernel writes out of bounds: the result is silently
+ * wrong, or a later CUDA call reports `cudaErrorIllegalAddress`.
+ *
+ * For those partition counts, hash the key columns, take the remainder, and
+ * partition by that map instead. Rows land in the same partitions (the same row
+ * hasher and the same remainder), the scratch is 12 bytes per row instead of
+ * `num_partitions / 32` bytes per row, and no index depends on the product.
+ */
+[[nodiscard]] std::pair<std::unique_ptr<cudf::table>, std::vector<cudf::size_type>>
+safe_hash_partition(cudf::table_view const& table,
+                    std::vector<cudf::size_type> const& columns_to_hash,
+                    int num_partitions,
+                    cudf::hash_id hash_function,
+                    std::uint32_t seed,
+                    cuda::stream_ref stream,
+                    rmm::device_async_resource_ref mr)
+{
+  auto const keys = table.select(columns_to_hash);
+  auto const any_nested =
+    std::ranges::any_of(keys, [](cudf::column_view const& c) { return cudf::is_nested(c.type()); });
+  if (num_partitions <= cudf_hash_partition_optimized_limit ||
+      hash_function != cudf::hash_id::HASH_MURMUR3 || columns_to_hash.empty() ||
+      table.num_rows() == 0 || any_nested) {
+    return cudf::hash_partition(
+      table, columns_to_hash, num_partitions, hash_function, seed, stream, mr);
+  }
+  auto hashes        = cudf::hashing::murmurhash3_x86_32(keys, seed, stream, mr);
+  auto const divisor = cudf::numeric_scalar<std::uint32_t>(
+    rapidsmpf::safe_cast<std::uint32_t>(num_partitions), true, stream, mr);
+  auto partition_map = cudf::binary_operation(hashes->view(),
+                                              divisor,
+                                              cudf::binary_operator::MOD,
+                                              cudf::data_type{cudf::type_id::UINT32},
+                                              stream,
+                                              mr);
+  hashes.reset();
+  return cudf::partition(table, partition_map->view(), num_partitions, stream, mr);
+}
 
 /**
  * @brief Verify that a reservation covers the bytes about to be split off it.
@@ -128,7 +184,7 @@ std::pair<std::vector<cudf::table_view>, std::unique_ptr<cudf::table>> partition
   // at least the size of the table.
   auto reservation = br->reserve_device_memory_and_spill(
     estimated_memory_usage(table, stream), allow_overbooking, reservation_context);
-  auto [partition_table, offsets] = cudf::hash_partition(
+  auto [partition_table, offsets] = safe_hash_partition(
     table, columns_to_hash, num_partitions, hash_function, seed, stream, br->device_mr());
   reservation.clear();
 
@@ -202,7 +258,7 @@ std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData> partition
   }
 
   auto res                       = reservation.split(reorder_bytes);
-  auto [reordered, split_points] = cudf::hash_partition(
+  auto [reordered, split_points] = safe_hash_partition(
     table, columns_to_hash, num_partitions, hash_function, seed, stream, br->device_mr());
   res.clear();  // The reorder has landed, hand its bytes back.
   std::vector<cudf::size_type> splits(split_points.begin() + 1, split_points.end() - 1);

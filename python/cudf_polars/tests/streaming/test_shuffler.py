@@ -4,17 +4,22 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 
+import pyarrow as pa
 import pytest
 
 import polars as pl
 
+import pylibcudf as plc
+import rmm.mr
 from cudf_streaming.channel_metadata import (
     ChannelMetadata,
     HashScheme,
     Partitioning,
 )
 from cudf_streaming.table_chunk import TableChunk
+from rmm.pylibrmm.stream import DEFAULT_STREAM
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.dsl import expr
@@ -25,6 +30,7 @@ from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.collectives.shuffle import (
     LocalRepartitioner,
     ShuffleManager,
+    _hash_partition,
 )
 from cudf_polars.streaming.actor_graph.utils import (
     _is_already_partitioned,
@@ -340,3 +346,35 @@ def test_local_repartitioner_index(spmd_engine, local_count) -> None:
             engine=spmd_engine, local_df=local_df, op_id=op_id
         )
     assert global_df.height == 12 * comm.nranks
+
+
+@pytest.mark.parametrize("num_partitions", [8, 1024, 1025, 3000])
+def test_hash_partition_matches_libcudf(num_partitions: int) -> None:
+    # Above 1024 partitions ``_hash_partition`` hashes the keys and partitions by
+    # the resulting map instead of calling ``cudf::hash_partition``. Rows must
+    # land in the same partitions either way.
+    n = 50_000
+    table = plc.Table.from_arrow(
+        pa.table(
+            {
+                "index": pa.array(range(n), type=pa.int64()),
+                "a": pa.array([(i * 7919) % 10_007 for i in range(n)], type=pa.int64()),
+                "b": pa.array([f"k{i % 997:04d}" for i in range(n)]),
+            }
+        )
+    )
+    keys = plc.Table(table.columns()[1:])
+    mr = rmm.mr.get_current_device_resource()
+    got, got_offsets = _hash_partition(
+        table, keys, num_partitions, stream=DEFAULT_STREAM, mr=mr
+    )
+    expect, expect_offsets = plc.partitioning.hash_partition(
+        table, keys, num_partitions
+    )
+    assert list(got_offsets) == list(expect_offsets)
+    # Row order inside a partition is not specified, the row index column is
+    # unique: the sorted indexes of every partition must match.
+    got_index = got.columns()[0].to_arrow().to_pylist()
+    expect_index = expect.columns()[0].to_arrow().to_pylist()
+    for start, stop in itertools.pairwise(got_offsets):
+        assert sorted(got_index[start:stop]) == sorted(expect_index[start:stop])
